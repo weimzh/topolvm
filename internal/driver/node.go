@@ -200,6 +200,13 @@ func toReadOnlyMountOption(readOnly bool) []string {
 }
 
 func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVolumeRequest, lv *proto.LogicalVolume) error {
+	// If already registered as a Kata direct volume, the guest owns the block
+	// device. Re-mounting it on the host would double-mount a live ext4 and
+	// corrupt it, so treat repeated publish calls as an idempotent no-op.
+	if isDirectVolumeRegistered(req.GetTargetPath()) {
+		return nil
+	}
+
 	// Check request
 	mountOption := req.GetVolumeCapability().GetMount()
 	if mountOption.FsType == "" {
@@ -260,6 +267,28 @@ func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVol
 	} else if err != nil {
 		return status.Errorf(codes.Internal, "could not determine if fs needed resize after mount: target=%s, error=%v", req.GetTargetPath(), err)
 	}
+
+	// Register direct volume for Kata Containers virtio-blk/scsi passthrough.
+	// The host-side mount was only needed to format and set root permissions;
+	// unmount it so the guest can own the block device exclusively (host ext4
+	// and guest ext4 cannot both hold the same device). Any failure here is
+	// fatal: we must not silently fall back to a host mount, so return an error
+	// and let kubelet retry NodePublishVolume.
+	if err := s.mounter.Unmount(req.GetTargetPath()); err != nil {
+		return status.Errorf(codes.Internal, "failed to unmount before direct volume registration: target=%s, error=%v", req.GetTargetPath(), err)
+	}
+	// Flush the block device so the guest's O_DIRECT reads see exactly what ext4
+	// wrote; otherwise the guest may fail to mount with EBADMSG (csum mismatch).
+	if err := flushBlockDevice(lv.GetPath()); err != nil {
+		return status.Errorf(codes.Internal, "failed to flush block device before direct volume registration: device=%s, error=%v", lv.GetPath(), err)
+	}
+	if err := addDirectVolume(req.GetTargetPath(), lv.GetPath(), mountOption.FsType, req.GetReadonly()); err != nil {
+		return status.Errorf(codes.Internal, "failed to register direct volume: target=%s, error=%v", req.GetTargetPath(), err)
+	}
+	nodeLogger.Info("direct volume registered",
+		"volume_id", req.GetVolumeId(),
+		"target_path", req.GetTargetPath(),
+		"device", lv.GetPath())
 
 	nodeLogger.Info("NodePublishVolume(fs) succeeded",
 		"volume_id", req.GetVolumeId(),
@@ -348,6 +377,13 @@ func (s *nodeServerNoLocked) NodeUnpublishVolume(ctx context.Context, req *csi.N
 
 func (s *nodeServerNoLocked) nodeUnpublishFilesystemVolume(req *csi.NodeUnpublishVolumeRequest) error {
 	targetPath := req.GetTargetPath()
+
+	// Remove direct volume registration before unmount
+	if err := removeDirectVolume(targetPath); err != nil {
+		nodeLogger.Error(err, "failed to remove direct volume",
+			"volume_id", req.GetVolumeId(),
+			"target_path", targetPath)
+	}
 
 	if err := mountutil.CleanupMountPoint(targetPath, s.mounter, true); err != nil {
 		return status.Errorf(codes.Internal, "unmount failed for %s: error=%v", targetPath, err)
