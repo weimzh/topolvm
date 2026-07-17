@@ -14,6 +14,7 @@ import (
 	"github.com/topolvm/topolvm/internal/getter"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -124,6 +125,7 @@ func (v *volumeGetter) Get(ctx context.Context, volumeID string) (*topolvmv1.Log
 
 //+kubebuilder:rbac:groups=topolvm.io,resources=logicalvolumes,verbs=get;list;watch;create;delete
 //+kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
+//+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get
 
 // NewLogicalVolumeService returns LogicalVolumeService.
 func NewLogicalVolumeService(mgr manager.Manager) (*LogicalVolumeService, error) {
@@ -153,44 +155,69 @@ func NewLogicalVolumeService(mgr manager.Manager) (*LogicalVolumeService, error)
 	}, nil
 }
 
-// CreateVolume creates volume
-func (s *LogicalVolumeService) CreateVolume(ctx context.Context, node, dc, oc, name, sourceName string, requestBytes int64) (*topolvmv1.LogicalVolume, error) {
-	logger.Info("k8s.CreateVolume called", "name", name, "node", node, "size", requestBytes, "sourceName", sourceName)
-	var lv *topolvmv1.LogicalVolume
-	// if the create volume request has no source, proceed with regular lv creation.
-	if sourceName == "" {
-		lv = &topolvmv1.LogicalVolume{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name,
-			},
-			Spec: topolvmv1.LogicalVolumeSpec{
-				Name:                name,
-				NodeName:            node,
-				DeviceClass:         dc,
-				LvcreateOptionClass: oc,
-				Size:                *resource.NewQuantity(requestBytes, resource.BinarySI),
-			},
-		}
+// CreateVolume creates volume.
+//
+// sourceName names another LogicalVolume CR to clone/restore from (CSI VolumeContentSource path);
+// lvmSource names an existing underlying LVM logical volume directly and bypasses any Kubernetes
+// resource lookup. The two are mutually exclusive: when lvmSource != "" the resulting LogicalVolume
+// carries spec.lvmSourceVolume + accessType "rw"; otherwise the legacy source-name semantics apply;
+// otherwise a plain LV is created.
+func (s *LogicalVolumeService) CreateVolume(ctx context.Context, node, dc, oc, name, sourceName, lvmSource string, requestBytes int64) (*topolvmv1.LogicalVolume, error) {
+	logger.Info("k8s.CreateVolume called", "name", name, "node", node, "size", requestBytes,
+		"sourceName", sourceName, "lvmSource", lvmSource)
 
-	} else {
-		// On the other hand, if a volume has a datasource, create a thin snapshot of the source volume with READ-WRITE access for volume cloning.
-		lv = &topolvmv1.LogicalVolume{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name,
-			},
-			Spec: topolvmv1.LogicalVolumeSpec{
-				Name:                name,
-				NodeName:            node,
-				DeviceClass:         dc,
-				LvcreateOptionClass: oc,
-				Size:                *resource.NewQuantity(requestBytes, resource.BinarySI),
-				Source:              sourceName,
-				AccessType:          "rw",
-			},
-		}
+	spec := topolvmv1.LogicalVolumeSpec{
+		Name:                name,
+		NodeName:            node,
+		DeviceClass:         dc,
+		LvcreateOptionClass: oc,
+		Size:                *resource.NewQuantity(requestBytes, resource.BinarySI),
+	}
+
+	switch {
+	case lvmSource != "":
+		// Clone directly from a pre-provisioned underlying LVM logical volume whose name was carried
+		// in via a PVC annotation. No Kubernetes resource lookup happens here; the raw name becomes
+		// the origin of a writable thin-snapshot at the node side, identical in spirit to a restore clone
+		// but resolved outside the CSI VolumeContentSource flow.
+		spec.LVMSourceVolume = lvmSource
+		spec.AccessType = "rw"
+
+	case sourceName != "":
+		// A datasource-backed request creates a thin snapshot of the named source LogicalVolume with
+		// READ-WRITE access so it can be consumed as an independent cloned/restored volume.
+		spec.Source = sourceName
+		spec.AccessType = "rw"
+	}
+
+	lv := &topolvmv1.LogicalVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+		},
+		Spec: spec,
 	}
 
 	return s.createAndWait(ctx, lv)
+}
+
+// ResolveLVMSourceVolume looks up the PersistentVolumeClaim identified by pvcNamespace/pvcName — these
+// values originate from the csi.storage.k8s.io/pvc/{namespace,name} parameters that csi-provisioner
+// injects into CreateVolumeRequest.Parameters only while running with --extra-create-metadata enabled —
+// and returns its golden-source annotation value naming a pre-provisioned underlying LVM logical volume
+// to clone from (see topolvm.GoldenSourceKey).
+//
+// It returns ("", nil) whenever either identifier is missing or the PVC does not carry such annotation,
+// letting callers transparently fall back to standard provisioning rather than treating absence as error.
+// Actual lookup errors (e.g. PVC truly missing despite being referenced by csi-provisioner) propagate up.
+func (s *LogicalVolumeService) ResolveLVMSourceVolume(ctx context.Context, pvcNamespace, pvcName string) (string, error) {
+	if pvcNamespace == "" || pvcName == "" {
+		return "", nil
+	}
+	pvc := new(corev1.PersistentVolumeClaim)
+	if err := s.getter.Get(ctx, client.ObjectKey{Namespace: pvcNamespace, Name: pvcName}, pvc); err != nil {
+		return "", err
+	}
+	return pvc.Annotations[topolvm.GoldenSourceKey], nil
 }
 
 // DeleteVolume deletes volume
@@ -364,7 +391,11 @@ func (s *LogicalVolumeService) create(ctx context.Context, lv *topolvmv1.Logical
 		if err := s.writer.Create(ctx, lv); err != nil {
 			return err
 		}
-		logger.Info("created LogicalVolume CR", "name", lv.Name, "source", lv.Spec.Source, "accessType", lv.Spec.AccessType)
+		logger.Info("created LogicalVolume CR",
+			"name", lv.Name,
+			"source", lv.Spec.Source,
+			"lvmSourceVolume", lv.Spec.LVMSourceVolume,
+			"accessType", lv.Spec.AccessType)
 		return nil
 	}
 

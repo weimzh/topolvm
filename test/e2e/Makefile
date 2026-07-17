@@ -262,6 +262,14 @@ common/create-vg:
 	$(SUDO) losetup -f $(BACKING_STORE)/backing_store$(ID)_7
 	$(SUDO) vgcreate -y node$(ID)-thin1 $$($(SUDO) losetup -j $(BACKING_STORE)/backing_store$(ID)_7 | cut -d: -f1)
 	$(SUDO) lvcreate -T -n pool0 -L 4G node$(ID)-thin1
+	# Pre-seed a "golden" logical volume that the miaoda.io/golden-source PVC annotation
+	# (see docs/snapshot-and-restore.md) clones from. It lives in the same thinpool and carries a
+	# formatted filesystem + marker file so e2e can assert payload propagation through the clone.
+	$(SUDO) lvcreate -T node$(ID)-thin1/pool0 -V 4G -n golden-store-v1
+	$(SUDO) mkfs.xfs /dev/node$(ID)-thin1/golden-store-v1
+	seedmnt=$$(mktemp -d); $(SUDO) mount /dev/node$(ID)-thin1/golden-store-v1 $$seedmnt; \
+		echo "golden-payload" | $(SUDO) tee $$seedmnt/marker.txt >/dev/null; \
+		$(SUDO) umount $$seedmnt; rmdir $$seedmnt
 	# Create Volume Group for Volume Health Monitoring Failure Check
 	truncate --size=2G $(BACKING_STORE)/backing_store$(ID)_8
 	truncate --size=2G $(BACKING_STORE)/backing_store$(ID)_9

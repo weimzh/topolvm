@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/topolvm/topolvm"
+
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
@@ -17,11 +19,22 @@ var (
 
 	//go:embed testdata/cloning/clone-pvc-template.yaml
 	thinPvcCloneTemplateYAML string
+
+	//go:embed testdata/thin_provisioning/golden-source-pvc-template.yaml
+	goldenSourcePVCTemplateYAML string
 )
 
 const (
 	thinClonePVCName = "thin-clone"
 	thinClonePodName = "thin-clone-pod"
+
+	// goldenLVName names the pre-seeded underlying LVM logical volume created on each worker by
+	// test/e2e/Makefile::common/create-vg. PVCs annotated miaoda.io/golden-source=<this> are cloned
+	// straight from it, bypassing the CSI VolumeContentSource flow.
+	goldenLVName             = "golden-store-v1"
+	goldenClonePVCName       = "thin-golden-clone"
+	goldenClonePodName       = "goldpod"
+	goldenReqBytes     int64 = 4 << 30 // matches the seeded golden LV virtual size
 )
 
 func testPVCClone() {
@@ -193,10 +206,73 @@ func testPVCClone() {
 
 		By("validating if the cloned volume is present and is not deleted")
 		lvName, err = getLVNameOfPVC(thinClonePVCName, nsCloneTest)
-		Expect(err).Should(Succeed())
+		Expect(err).To(Succeed())
 
 		_, err = getLVInfo(lvName)
-		Expect(err).Should(Succeed())
+		Expect(err).To(Succeed())
 	})
 
+	It("should clone a PVC from a pre-provisioned LVM LV via the golden-source annotation", func() {
+		// Keep this scenario coupled to the annotation key declared in constants.go so renames surface here.
+		_ = topolvm.GoldenSourceKey
+
+		By("deploying an annotated PVC pointing at the pre-seeded golden LV")
+		goldenPVCYAML := []byte(fmt.Sprintf(goldenSourcePVCTemplateYAML, goldenClonePVCName, goldenLVName, goldenReqBytes))
+		_, err := kubectlWithInput(goldenPVCYAML, "apply", "-n", nsCloneTest, "-f", "-")
+		Expect(err).ShouldNot(HaveOccurred())
+
+		By("waiting for the annotated PVC to bind as an rw thin-snapshot of the golden origin")
+		Eventually(func() error {
+			var pvc corev1.PersistentVolumeClaim
+			err := getObjects(&pvc, "pvc", "-n", nsCloneTest, goldenClonePVCName)
+			if err != nil {
+				return fmt.Errorf("failed to get PVC. err: %w", err)
+			}
+			if pvc.Status.Phase != corev1.ClaimBound {
+				return fmt.Errorf("PVC %s is not bound", goldenClonePVCName)
+			}
+			return nil
+		}).Should(Succeed())
+
+		var lvName string
+		Eventually(func() error {
+			lvName, err = getLVNameOfPVC(goldenClonePVCName, nsCloneTest)
+			return err
+		}).Should(Succeed())
+
+		By("confirming that the cloned volume was created in the thin volume group and pool")
+		var lv *lvinfo
+		Eventually(func() error {
+			lv, err = getLVInfo(lvName)
+			return err
+		}).Should(Succeed())
+		Expect(lv.vgName).Should(Equal("node1-thin1"))
+		Expect(lv.poolName).Should(Equal("pool0"))
+
+		By("mounting the cloned volume and reading back the seeded payload through it")
+		podYAML := []byte(fmt.Sprintf(thinPodTemplateYAML, goldenClonePodName, goldenClonePVCName))
+		_, err = kubectlWithInput(podYAML, "apply", "-n", nsCloneTest, "-f", "-")
+		Expect(err).ShouldNot(HaveOccurred())
+
+		Eventually(func() error {
+			out, err := kubectl("exec", "-n", nsCloneTest, goldenClonePodName, "--", "cat", "/test1/marker.txt")
+			if err != nil {
+				return fmt.Errorf("failed to cat marker.txt. err: %w", err)
+			}
+			if strings.TrimSpace(string(out)) != "golden-payload" {
+				return fmt.Errorf("marker.txt=%q want=golden-payload", out)
+			}
+			return nil
+		}).Should(Succeed())
+
+		By("confirming the cloned snapshot is writable (rw access type)")
+		Eventually(func() error {
+			_, err := kubectl("exec", "-n", nsCloneTest, goldenClonePodName, "--",
+				"bash", "-c", `echo writable > /test1/write.txt`)
+			return err
+		}).Should(Succeed())
+		stdout, err := kubectl("exec", "-n", nsCloneTest, goldenClonePodName, "--", "cat", "/test1/write.txt")
+		Expect(err).ShouldNot(HaveOccurred())
+		Expect(strings.TrimSpace(string(stdout))).To(Equal("writable"))
+	})
 }

@@ -277,7 +277,26 @@ func (s controllerServerNoLocked) CreateVolume(ctx context.Context, req *csi.Cre
 	}
 	name = strings.ToLower(name)
 
-	volume, err := s.lvService.CreateVolume(ctx, node, deviceClass, lvcreateOptionClass, name, sourceName, requestCapacityBytes)
+	// Golden-source shortcut: when no CSI VolumeContentSource accompanies this request, consult the
+	// originating PersistentVolumeClaim's miaoda.io/golden-source annotation instead. Its presence names
+	// an underlying LVM logical volume to clone directly from, sidestepping VolumeSnapshot/dataSourceRef.
+	// The PVC coordinates reach us only via csi.storage.k8s.io/pvc/{namespace,name} keys that
+	// csi-provisioner injects under --extra-create-metadata; without them nothing changes here and normal
+	// provisioning proceeds untouched.
+	lvmSource := ""
+	if source == nil {
+		params := req.GetParameters()
+		resolved, errResolve := s.lvService.ResolveLVMSourceVolume(
+			ctx, params["csi.storage.k8s.io/pvc/namespace"], params["csi.storage.k8s.io/pvc/name"])
+		if errResolve != nil {
+			ctrlLogger.Error(errResolve, "failed to resolve golden-source PVC annotation",
+				"name", name)
+			return nil, status.Errorf(codes.Internal, "failed to read golden-source PVC annotation: %v", errResolve)
+		}
+		lvmSource = resolved
+	}
+
+	volume, err := s.lvService.CreateVolume(ctx, node, deviceClass, lvcreateOptionClass, name, sourceName, lvmSource, requestCapacityBytes)
 	if err != nil {
 		_, ok := status.FromError(err)
 		if !ok {

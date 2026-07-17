@@ -166,6 +166,9 @@ spec:
             - --enable-capacity
             - --capacity-ownerref-level=2
             {{- end }}
+            {{- if .Values.controller.enableExtraCreateMetadata }}
+            - --extra-create-metadata
+            {{- end }}
           ports:
             - containerPort: 9809
               name: csi-provisioner

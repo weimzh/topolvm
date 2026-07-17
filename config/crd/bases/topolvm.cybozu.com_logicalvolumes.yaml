@@ -49,6 +49,16 @@ spec:
                 type: string
               lvcreateOptionClass:
                 type: string
+              lvmSourceVolume:
+                description: |-
+                  'lvmSourceVolume' directly names an existing underlying LVM logical volume that should
+                  serve as the origin of a writable thin-snapshot at creation time. Unlike 'source', no
+                  Kubernetes resource lookup is performed for this value; it is forwarded verbatim as the
+                  source-volume name to lvmd's CreateLVSnapshot RPC. When set, 'source' MUST remain empty
+                  and 'accessType' is treated as "rw". The named LV must already exist on the target node's
+                  device-class VG/thin-pool before provisioning; otherwise creation fails back through lvmd errors.
+                  Typically populated from a PVC annotation rather than from a CSI VolumeContentSource.
+                type: string
               name:
                 type: string
               nodeName:

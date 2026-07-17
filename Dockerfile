@@ -1,5 +1,5 @@
 # Build topolvm
-FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS build-topolvm
+FROM docker.io/golang:1.25-bookworm AS build-topolvm
 
 # Get argument
 ARG TOPOLVM_VERSION

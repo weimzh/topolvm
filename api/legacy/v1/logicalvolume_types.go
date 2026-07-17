@@ -30,6 +30,16 @@ type LogicalVolumeSpec struct {
 	// This field is populated only when LogicalVolume has a source.
 	//+kubebuilder:validation:Optional
 	AccessType string `json:"accessType,omitempty"`
+
+	//'lvmSourceVolume' directly names an existing underlying LVM logical volume that should
+	// serve as the origin of a writable thin-snapshot at creation time. Unlike 'source', no
+	// Kubernetes resource lookup is performed for this value; it is forwarded verbatim as the
+	// source-volume name to lvmd's CreateLVSnapshot RPC. When set, 'source' MUST remain empty
+	// and 'accessType' is treated as "rw". The named LV must already exist on the target node's
+	// device-class VG/thin-pool before provisioning; otherwise creation fails back through lvmd errors.
+	// Typically populated from a PVC annotation rather than from a CSI VolumeContentSource.
+	//+kubebuilder:validation:Optional
+	LVMSourceVolume string `json:"lvmSourceVolume,omitempty"`
 }
 
 // LogicalVolumeStatus defines the observed state of LogicalVolume
@@ -61,6 +71,9 @@ func (lv *LogicalVolume) IsCompatibleWith(lv2 *LogicalVolume) bool {
 		return false
 	}
 	if lv.Spec.Source != lv2.Spec.Source {
+		return false
+	}
+	if lv.Spec.LVMSourceVolume != lv2.Spec.LVMSourceVolume {
 		return false
 	}
 	if lv.Spec.Size.Cmp(lv2.Spec.Size) != 0 {

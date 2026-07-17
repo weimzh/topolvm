@@ -186,7 +186,11 @@ func (s *lvService) CreateLVSnapshot(ctx context.Context, req *proto.CreateLVSna
 	}
 
 	if sizeOnCreation > desiredSize {
-		return nil, status.Errorf(codes.OutOfRange, "requested size %v is smaller than source logical volume: %v", desiredSize, sizeOnCreation)
+		// For golden-source clones (and any thin-snapshot request where the caller intentionally
+		// requests less than the source), honour the source size. Thin snapshots cannot be created
+		// smaller than their origin; the caller receives back the actual size via SizeBytes so the
+		// PV/PVC capacity is updated correctly.
+		desiredSize = sizeOnCreation
 	}
 
 	pool, err := vg.FindPool(ctx, dc.ThinPoolConfig.Name)

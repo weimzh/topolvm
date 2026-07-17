@@ -204,8 +204,30 @@ func (r *LogicalVolumeReconciler) createLV(ctx context.Context, log logr.Logger,
 
 		var volume *proto.LogicalVolume
 
-		// Create a snapshot LV
-		if lv.Spec.Source != "" {
+		switch {
+		case lv.Spec.LVMSourceVolume != "":
+			// Clone directly from a pre-provisioned underlying LVM logical volume whose name is carried
+			// verbatim on spec.lvmSourceVolume (typically driven by the miaoda.io/golden-source PVC
+			// annotation). No Kubernetes resource lookup happens here, nor can we pre-check size against
+			// an origin CR; the raw value is forwarded straight to lvmd as the origin of a writable
+			// thin-snapshot.
+			resp, err := r.lvService.CreateLVSnapshot(ctx, &proto.CreateLVSnapshotRequest{
+				Name:         string(lv.UID),
+				DeviceClass:  lv.Spec.DeviceClass,
+				SourceVolume: lv.Spec.LVMSourceVolume,
+				SizeBytes:    reqBytes,
+				AccessType:   "rw",
+			})
+			if err != nil {
+				code, message := extractFromError(err)
+				log.Error(err, message)
+				lv.Status.Code = code
+				lv.Status.Message = message
+				return err
+			}
+			volume = resp.Snapshot
+
+		case lv.Spec.Source != "":
 			// accessType should be either "readonly" or "readwrite".
 			if lv.Spec.AccessType != "ro" && lv.Spec.AccessType != "rw" {
 				return fmt.Errorf("invalid access type for source volume: %s", lv.Spec.AccessType)
@@ -237,7 +259,8 @@ func (r *LogicalVolumeReconciler) createLV(ctx context.Context, log logr.Logger,
 				return err
 			}
 			volume = resp.Snapshot
-		} else {
+
+		default:
 			// Create a regular lv
 			resp, err := r.lvService.CreateLV(ctx, &proto.CreateLVRequest{
 				Name:                string(lv.UID),

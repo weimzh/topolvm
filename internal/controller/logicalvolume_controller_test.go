@@ -23,6 +23,11 @@ import (
 
 var volumes = &[]*proto.LogicalVolume{}
 
+// recordedSnapshotReqs captures every CreateLVSnapshot invocation observed by MockLVServiceClient.
+// Like `volumes` above it is package-global so that copies of the mock held inside separate manager
+// instances still observe the same sequence, letting assertions inspect what the reconciler forwarded.
+var recordedSnapshotReqs []*proto.CreateLVSnapshotRequest
+
 type MockVGServiceClient struct {
 }
 
@@ -60,8 +65,16 @@ func (c MockLVServiceClient) CreateLV(ctx context.Context, in *proto.CreateLVReq
 }
 
 // CreateLVSnapshot implements proto.LVServiceClient.
-func (MockLVServiceClient) CreateLVSnapshot(ctx context.Context, in *proto.CreateLVSnapshotRequest, opts ...grpc.CallOption) (*proto.CreateLVSnapshotResponse, error) {
-	panic("unimplemented")
+func (c MockLVServiceClient) CreateLVSnapshot(ctx context.Context, in *proto.CreateLVSnapshotRequest, opts ...grpc.CallOption) (*proto.CreateLVSnapshotResponse, error) {
+	// Mirror CreateLV: register the produced LV so subsequent reconciles observe it via GetLVList
+	// and treat the volume as already existing (idempotent), instead of re-snapshotting forever.
+	snap := &proto.LogicalVolume{
+		Name:      in.Name,
+		SizeBytes: in.SizeBytes,
+	}
+	*volumes = append(*volumes, snap)
+	recordedSnapshotReqs = append(recordedSnapshotReqs, in)
+	return &proto.CreateLVSnapshotResponse{Snapshot: snap}, nil
 }
 
 // RemoveLV implements proto.LVServiceClient.
@@ -228,5 +241,55 @@ var _ = Describe("LogicalVolume controller", func() {
 			}
 			return !controllerutil.ContainsFinalizer(&lv, topolvm.GetLogicalVolumeFinalizer())
 		}, "2s").Should(BeTrue())
+	})
+
+	It("should clone directly from spec.lvmSourceVolume via lvmd CreateLVSnapshot", func() {
+		startReconciler("-lvm-src")
+
+		ctx := context.Background()
+
+		node := corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: nodeNameBase + "-lvm-src",
+				Finalizers: []string{
+					topolvm.GetNodeFinalizer(),
+				},
+			},
+		}
+		err := k8sClient.Create(ctx, &node)
+		Expect(err).NotTo(HaveOccurred())
+
+		recordedSnapshotReqs = nil
+		const golden = "golden-store-v1"
+
+		lv := topolvmv1.LogicalVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: logicalVolumeNameBase + "-lvm-src",
+			},
+			Spec: topolvmv1.LogicalVolumeSpec{
+				NodeName:        node.Name,
+				DeviceClass:     storageClassNameBase + "-lvm-src",
+				LVMSourceVolume: golden,
+				Size:            *resource.NewQuantity(4<<30, resource.BinarySI),
+			},
+		}
+		err = k8sClient.Create(ctx, &lv)
+		Expect(err).NotTo(HaveOccurred())
+
+		// The reconciler must skip K8s-resource resolution for raw-source clones, forward
+		// spec.lvmSourceVolume verbatim as SourceVolume with AccessType "rw", and surface a volumeID.
+		Eventually(func(g Gomega) {
+			fetched := &topolvmv1.LogicalVolume{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&lv), fetched)).To(Succeed())
+			g.Expect(fetched.Status.VolumeID).NotTo(BeEmpty())
+
+			g.Expect(recordedSnapshotReqs).To(ContainElement(
+				SatisfyAll(
+					WithTransform(func(r *proto.CreateLVSnapshotRequest) string { return r.GetSourceVolume() }, Equal(golden)),
+					WithTransform(func(r *proto.CreateLVSnapshotRequest) string { return r.GetAccessType() }, Equal("rw")),
+					WithTransform(func(r *proto.CreateLVSnapshotRequest) string { return r.GetName() }, Equal(string(fetched.UID))),
+				),
+			))
+		}).Should(Succeed())
 	})
 })

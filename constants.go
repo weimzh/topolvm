@@ -81,6 +81,18 @@ const LegacyPVCFinalizer = legacyPluginName + "/pvc"
 // LastResizeFSRequestedAtKey is the annotation key that represents the timestamp of the resizefs request to kubelet.
 const LastResizeFSRequestedAtKey = pluginName + "/last-resizefs-requested-at"
 
+// GoldenSourceKey is a PersistentVolumeClaim annotation key. When present on a PVC,
+// its value names an existing underlying LVM logical volume that must be used as the
+// origin of a writable thin-snapshot while provisioning this volume, bypassing the
+// standard VolumeSnapshot/dataSourceRef flow. The named LV has to already exist on
+// the selected node's device-class VG/thin-pool for whichever node gets scheduled;
+// otherwise creation fails back through LVMd errors.
+//
+// Unlike the keys above this constant intentionally lives under a third-party domain
+// ("miaoda.io") rather than under the configurable pluginName/legacyPluginName prefixes,
+// because it carries site-local semantics external to TopoLVM itself.
+const GoldenSourceKey = "miaoda.io/golden-source"
+
 // DefaultCSISocket is the default path of the CSI socket file.
 const DefaultCSISocket = "/run/topolvm/csi-topolvm.sock"
 

@@ -432,6 +432,12 @@ controller:
   # controller.args -- Arguments to be passed to the command.
   args: []
 
+  # controller.enableExtraCreateMetadata -- Inject csi.storage.k8s.io/pvc/{namespace,name} into CreateVolume
+  #   parameters by passing --extra-create-metadata to csi-provisioner. Required when relying on the
+  #   miaoda.io/golden-source PVC annotation clone path; inert otherwise. Enabled by default so
+  #   annotation-based cloning works out of the box after upgrade. Set to false to restore prior sidecar args.
+  enableExtraCreateMetadata: true
+
   storageCapacityTracking:
     # controller.storageCapacityTracking.enabled -- Enable Storage Capacity Tracking for csi-provisioner.
     enabled: true
