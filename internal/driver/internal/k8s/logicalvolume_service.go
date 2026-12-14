@@ -410,11 +410,11 @@ func (s *LogicalVolumeService) create(ctx context.Context, lv *topolvmv1.Logical
 func (s *LogicalVolumeService) waitForVolumeProvisioning(ctx context.Context, lvName string) (*topolvmv1.LogicalVolume, error) {
 	var newLV topolvmv1.LogicalVolume
 	return &newLV, wait.Backoff{
-		Duration: 1 * time.Second,
-		Factor:   2,
+		Duration: 200 * time.Millisecond,
+		Factor:   1.5,
 		Jitter:   0.1,
 		Steps:    math.MaxInt,
-		Cap:      10 * time.Second,
+		Cap:      1 * time.Second,
 	}.DelayFunc().Until(ctx, true, false, func(ctx context.Context) (bool, error) {
 		if err := s.getter.Get(ctx, client.ObjectKey{Name: lvName}, &newLV); err != nil {
 			logger.Error(err, "failed to get LogicalVolume", "name", lvName)

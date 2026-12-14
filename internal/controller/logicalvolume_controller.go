@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -141,7 +142,9 @@ func (r *LogicalVolumeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	} else {
 		builder = builder.For(&topolvmv1.LogicalVolume{})
 	}
-	return builder.WithEventFilter(&logicalVolumeFilter{r.nodeName}).Complete(r)
+	return builder.
+		WithOptions(controller.Options{MaxConcurrentReconciles: logicalVolumeMaxConcurrentReconciles}).
+		WithEventFilter(&logicalVolumeFilter{r.nodeName}).Complete(r)
 }
 
 func (r *LogicalVolumeReconciler) removeLVIfExists(ctx context.Context, log logr.Logger, lv *topolvmv1.LogicalVolume) error {
